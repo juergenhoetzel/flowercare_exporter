@@ -189,7 +189,7 @@ class MiFloraManager:
                 "SetDiscoveryFilter",
                 GLib.Variant(
                     "(a{sv})",
-                    ({"UUIDs": GLib.Variant("as", [MIFLORA_UUID]), "Pattern": GLib.Variant.new_string("C4:7C:8D")},),
+                    ({"Pattern": GLib.Variant.new_string("C4:7C:8D")},),
                 ),
                 Gio.DBusCallFlags.NONE,
                 -1,
