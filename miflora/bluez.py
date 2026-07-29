@@ -9,49 +9,36 @@ from .metrics import MiFloraFirmwareBattery, MiFloraSensor
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib  # type: ignore
 
-
-def log_gerror_handler(log_message: str):
-    error_handler: Callable[[Any, GLib.Error, Any], None] = lambda _obj, error, user_data: log.warning(
-        f"{log_message}: {error.message}"
-    )
-    return error_handler
-
-
-MIFLORA_UUID = "0000fe95-0000-1000-8000-00805f9b34fb"  # FIXME: Duplicated
-MIFLORA_SERVICE_HISTORY_UUID = "00001206-0000-1000-8000-00805f9b34fb"  # unused
+MIFLORA_UUID = "0000fe95-0000-1000-8000-00805f9b34fb"
 log = logging.getLogger(__name__)
 
 
 def _error_handler(prefix: str):
-    return lambda __obj__, error, __userdata__: log.error(f"{prefix} error: {error.message}")
+    return lambda __obj__, error, __userdata__: log.error("%s error: %s", prefix, error.message)
 
 
 class MiFlora:
-    # internal
     _connect_lock = asyncio.Lock()  # prevent concurrent connections
     _device_proxy: Gio.DBusInterface
     _firmware_battery_proxy: Gio.DBusInterface
     _device_mode_proxy: Gio.DBusInterface
     _sensor_proxy: Gio.DBusInterface
-    on_services_disovered: Callable[["MiFlora"], None] = lambda miflora: log.debug(
-        f"Miflora {miflora.address} services discovered"
-    )
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"{self.alias} ({self.address})"
 
-    def __init__(self, object_path, alias, address, rssi):
+    def __init__(self, object_path: str, alias: str, address: str, rssi: float):
         self.object_path = object_path
         self.alias = alias
         self.address = address
         self.rssi = rssi
-        self._services_discovered = False
+        self._services_discovered = asyncio.Event()
 
     async def connect(self) -> bool:
-        "Connect async to the device"
+        """Connect async to the device."""
         async with MiFlora._connect_lock:
             try:
-                log.debug(f"Starting connection to  {self}")
+                log.debug("Starting connection to %s", self)
                 await self._device_proxy.call(
                     "Connect",
                     None,
@@ -60,19 +47,23 @@ class MiFlora:
                 )
                 return True
             except GLib.Error as err:
-                log.warning(f"Failed to connect to {self}: {err}")
+                log.warning("Failed to connect to %s: %s", self, err)
             return False
 
-    async def disconnect(self):
+    async def disconnect(self) -> None:
         await self._device_proxy.call(
-            "Disconnect",  # type: ignore
+            "Disconnect",
             None,
             Gio.DBusCallFlags.NONE,
             -1,
         )
 
-    async def blink(self):
-        self._device_mode_proxy.call(  # type: ignore
+    async def wait_for_services(self) -> None:
+        """Wait until GATT services have been resolved."""
+        await self._services_discovered.wait()
+
+    async def blink(self) -> None:
+        await self._device_mode_proxy.call(
             "WriteValue",
             GLib.Variant(
                 "(aya{sv})",
@@ -85,12 +76,10 @@ class MiFlora:
             -1,
         )
 
-    async def read_firmware_battery(
-        self,
-    ):
+    async def read_firmware_battery(self) -> MiFloraFirmwareBattery:
         val = (
             await self._firmware_battery_proxy.call(
-                "ReadValue",  # type: ignore
+                "ReadValue",
                 GLib.Variant("(a{sv})", ({},)),
                 Gio.DBusCallFlags.NONE,
                 -1,
@@ -102,7 +91,7 @@ class MiFlora:
 
     async def read_sensor(self) -> MiFloraSensor:
         await self._device_mode_proxy.call(
-            "WriteValue",  # type: ignore
+            "WriteValue",
             GLib.Variant(
                 "(aya{sv})",
                 (
@@ -113,61 +102,65 @@ class MiFlora:
             Gio.DBusCallFlags.NONE,
             -1,
         )
-        log.info(f"Changed to real time data mode: {self.alias}")
+        log.info("Changed to real time data mode: %s", self.alias)
         val = (
             await self._sensor_proxy.call(
-                "ReadValue",  # type: ignore
+                "ReadValue",
                 GLib.Variant("(a{sv})", (dict(),)),
                 Gio.DBusCallFlags.NONE,
                 -1,
             )
         ).unpack()[0]
 
-        log.debug(f"Got bytes from {self.alias} real time data: {bytes(val).hex()} ")
+        log.debug("Got bytes from %s real time data: %s", self.alias, bytes(val).hex())
         if len(val) == 16:
             temp_celsius = int.from_bytes(val[0:2], byteorder="little") / 10
             brightness_lux = int.from_bytes(val[3:7], byteorder="little")
             moisture_percent = val[7]
-            soil_conductivity_µS_cm = int.from_bytes(val[8:10], byteorder="little")
+            soil_conductivity = int.from_bytes(val[8:10], byteorder="little")
             return MiFloraSensor(
                 temp_celsius,
                 brightness_lux,
-                soil_conductivity_μS_cm,
+                soil_conductivity,
                 moisture_percent,
                 self.alias,
                 self.address,
                 self.rssi,
             )
-        else:
-            raise ValueError(f"Invalid data length {len(val)} read from {self.alias}: {bytes(val).hex()}")
+        raise ValueError(f"Invalid data length {len(val)} read from {self.alias}: {bytes(val).hex()}")
 
 
 class MiFloraManager:
-    mifloras: dict[str, MiFlora] = dict()
+    mifloras: dict[str, MiFlora]
 
-    def _get_matching_miflora(self, dbus_object) -> MiFlora | None:
-        found_list = [
-            self.mifloras[device_object_path]
-            for device_object_path in self.mifloras.keys()
-            if dbus_object.get_object_path().startswith(device_object_path)
-        ]
-        if found_list:
-            return found_list[0]
+    def _get_matching_miflora(self, dbus_object: Gio.DBusObject) -> MiFlora | None:
+        object_path = dbus_object.get_object_path()
+        for device_object_path, miflora in self.mifloras.items():
+            if object_path.startswith(device_object_path):
+                return miflora
+        return None
 
     def __init__(
         self,
         alias_mapping: dict[str, str],
-        removed_cb: Callable[[MiFlora], None] = lambda miflora: log.debug(f"{miflora} vanished"),
+        removed_cb: Callable[[MiFlora], None] = lambda miflora: log.debug("%s vanished", miflora),
     ):
+        self.mifloras = {}
         self.alias_mapping = alias_mapping
         self._removed_cb = removed_cb
         self._bluez_object_manager = Gio.DBusObjectManagerClient.new_for_bus_sync(
-            Gio.BusType.SYSTEM, Gio.DBusObjectManagerClientFlags.DO_NOT_AUTO_START, "org.bluez", "/", None, None, None
+            Gio.BusType.SYSTEM,
+            Gio.DBusObjectManagerClientFlags.DO_NOT_AUTO_START,
+            "org.bluez",
+            "/",
+            None,
+            None,
+            None,
         )
         self._bluez_object_manager.connect("interface-proxy-properties-changed", self._properties_changed)
         self._bluez_object_manager.connect("object-removed", self._object_removed)
 
-    async def setup_adapter(self):
+    async def setup_adapter(self) -> None:
         adapters = [
             object for object in self._bluez_object_manager.get_objects() if object.get_interface("org.bluez.Adapter1")
         ]
@@ -182,8 +175,8 @@ class MiFloraManager:
         adapter_props_proxy.Set(  # type: ignore
             "(ssv)", "org.bluez.Adapter1", "Powered", GLib.Variant.new_boolean(True)
         )
-        log.debug(f"Using adapter {adapter.get_object_path()}")
-        # Turn on MiFlora scanning
+        log.debug("Using adapter %s", adapter.get_object_path())
+        # Prefer MiFlora address prefix while scanning
         try:
             await adapter_proxy.call(  # type: ignore
                 "SetDiscoveryFilter",
@@ -195,15 +188,15 @@ class MiFloraManager:
                 -1,
             )
         except GLib.Error as err:
-            raise RuntimeError(f"Failed to SetDiscoveryFilter: {err}")
+            raise RuntimeError(f"Failed to SetDiscoveryFilter: {err}") from err
         self._adapter_proxy = adapter_proxy
         self._adapter_props_proxy = adapter.get_interface("org.freedesktop.DBus.Properties")
         await self.set_discovery()
 
     async def scan_mifloras(self) -> AsyncIterator[MiFlora]:
-        queue = asyncio.Queue()
+        queue: asyncio.Queue[MiFlora] = asyncio.Queue()
 
-        def _object_added(__ignored_client__, dbus_object: Gio.DBusObject):
+        def _object_added(__ignored_client__: Any, dbus_object: Gio.DBusObject) -> None:
             object_path = dbus_object.get_object_path()
             if (
                 dbus_object.get_interface("org.bluez.Device1")
@@ -218,14 +211,13 @@ class MiFloraManager:
 
                 if MIFLORA_UUID in uuids:
                     address = props_proxy.Get("(ss)", "org.bluez.Device1", "Address")  # type: ignore
-                    log.info(f"Miflora found :{address}")
+                    log.info("Miflora found: %s", address)
                     if alias := self.alias_mapping.get(address):
                         props_proxy.Set("(ssv)", "org.bluez.Device1", "Alias", GLib.Variant.new_string(alias))  # type: ignore
                     else:
                         alias = props_proxy.Get("(ss)", "org.bluez.Device1", "Alias")  # type: ignore
                     rssi = props_proxy.Get("(ss)", "org.bluez.Device1", "RSSI")  # type: ignore
                     miflora = MiFlora(object_path, alias, address, rssi)
-                    self.mifloras[object_path] = MiFlora(object_path, alias, address, rssi)
                     miflora._device_proxy = device_proxy
                     self.mifloras[object_path] = miflora
                     queue.put_nowait(miflora)
@@ -236,26 +228,25 @@ class MiFloraManager:
         while miflora := await queue.get():
             yield miflora
 
-    async def set_discovery(self, on=True) -> bool:
+    async def set_discovery(self, on: bool = True) -> bool:
         method = "StartDiscovery" if on else "StopDiscovery"
         try:
             await self._adapter_proxy.call(method, None, Gio.DBusCallFlags.NO_AUTO_START, 500)  # type: ignore
             return True
         except GLib.Error as error:
-            log.warning(f"{method}: {error.message}")
+            log.warning("%s: %s", method, error.message)
         return False
 
-    def _object_removed(self, __client__, dbus_object: Gio.DBusObject):
+    def _object_removed(self, __client__: Any, dbus_object: Gio.DBusObject) -> None:
         object_path = dbus_object.get_object_path()
-        if miflora := self.mifloras.get("object_path"):
+        if miflora := self.mifloras.pop(object_path, None):
             self._removed_cb(miflora)
-            del self.mifloras[object_path]
 
-    def _gatt_handler(self, dbus_object):
+    def _gatt_handler(self, dbus_object: Gio.DBusObject) -> None:
         if miflora := self._get_matching_miflora(dbus_object):
             props_proxy = dbus_object.get_interface("org.freedesktop.DBus.Properties")
             gatt_char_proxy = dbus_object.get_interface("org.bluez.GattCharacteristic1")
-            uuid = props_proxy.Get("(ss)", "org.bluez.GattCharacteristic1", "UUID")
+            uuid = props_proxy.Get("(ss)", "org.bluez.GattCharacteristic1", "UUID")  # type: ignore
             match uuid:
                 case "00001a02-0000-1000-8000-00805f9b34fb":  # FIRMWARE_BATTERY
                     miflora._firmware_battery_proxy = gatt_char_proxy
@@ -266,26 +257,26 @@ class MiFloraManager:
 
     def _properties_changed(
         self,
-        _client,
+        _client: Any,
         dbus_object: Gio.DBusObject,
-        _interface_proxy,
-        changed_properties_variant,
-        _invalidated_properties_variant,
-    ):
+        _interface_proxy: Any,
+        changed_properties_variant: GLib.Variant,
+        _invalidated_properties_variant: Any,
+    ) -> None:
         object_path = dbus_object.get_object_path()
         changed_properties = changed_properties_variant.unpack()
-        # wait for resolved services
         if miflora := self._get_matching_miflora(dbus_object):
             if changed_properties.get("ServicesResolved"):
-                log.debug(f"Services discovered: {object_path}, changed properties {changed_properties}")
-                miflora._services_discovered = True  # FIXME: Use condition variable?
+                log.debug("Services discovered: %s, changed properties %s", object_path, changed_properties)
+                miflora._services_discovered.set()
         elif MIFLORA_UUID in changed_properties.get("ServiceData", {}):
             log.debug(
-                f"Removing already discovered MiFlora {object_path} (previous session?), to rediscover services"
+                "Removing already discovered MiFlora %s (previous session?), to rediscover services",
+                object_path,
             )  # New devices are found using _object_added callback
-            (self)._adapter_proxy.RemoveDevice(  # type: ignore
+            self._adapter_proxy.RemoveDevice(  # type: ignore
                 "(o)",
                 object_path,
-                result_handler=lambda __obj__, __res__, __user__: log.debug(f"Removed {object_path}"),
+                result_handler=lambda __obj__, __res__, __user__: log.debug("Removed %s", object_path),
                 error_handler=_error_handler("Remove Device"),
             )
