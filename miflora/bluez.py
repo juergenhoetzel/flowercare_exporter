@@ -32,6 +32,7 @@ class MiFlora:
         self.alias = alias
         self.address = address
         self.rssi = rssi
+        self._services_resolved = False
         self._services_discovered = asyncio.Event()
 
     async def connect(self) -> bool:
@@ -58,8 +59,15 @@ class MiFlora:
             -1,
         )
 
+    def _gatt_proxies_ready(self) -> bool:
+        """True when all required GATT characteristic proxies are bound."""
+        return all(
+            getattr(self, attr, None) is not None
+            for attr in ("_firmware_battery_proxy", "_device_mode_proxy", "_sensor_proxy")
+        )
+
     async def wait_for_services(self) -> None:
-        """Wait until GATT services have been resolved."""
+        """Wait until GATT services are resolved and characteristic proxies are bound."""
         await self._services_discovered.wait()
 
     async def blink(self) -> None:
@@ -242,6 +250,20 @@ class MiFloraManager:
         if miflora := self.mifloras.pop(object_path, None):
             self._removed_cb(miflora)
 
+    def _try_mark_services_ready(self, miflora: MiFlora) -> None:
+        """Signal readiness only once ServicesResolved and all GATT proxies are in place."""
+        if miflora._services_resolved and miflora._gatt_proxies_ready():
+            miflora._services_discovered.set()
+
+    def _bind_existing_gatt(self, miflora: MiFlora) -> None:
+        """Bind GATT characteristics already present under the device path."""
+        for dbus_object in self._bluez_object_manager.get_objects():
+            path = dbus_object.get_object_path()
+            if path.startswith(miflora.object_path) and dbus_object.get_interface(
+                "org.bluez.GattCharacteristic1"
+            ):
+                self._gatt_handler(dbus_object)
+
     def _gatt_handler(self, dbus_object: Gio.DBusObject) -> None:
         if miflora := self._get_matching_miflora(dbus_object):
             props_proxy = dbus_object.get_interface("org.freedesktop.DBus.Properties")
@@ -254,6 +276,7 @@ class MiFloraManager:
                     miflora._device_mode_proxy = gatt_char_proxy
                 case "00001a01-0000-1000-8000-00805f9b34fb":  # SENSORS
                     miflora._sensor_proxy = gatt_char_proxy
+            self._try_mark_services_ready(miflora)
 
     def _properties_changed(
         self,
@@ -266,9 +289,16 @@ class MiFloraManager:
         object_path = dbus_object.get_object_path()
         changed_properties = changed_properties_variant.unpack()
         if miflora := self._get_matching_miflora(dbus_object):
-            if changed_properties.get("ServicesResolved"):
-                log.debug("Services discovered: %s, changed properties %s", object_path, changed_properties)
-                miflora._services_discovered.set()
+            if "ServicesResolved" in changed_properties:
+                if changed_properties["ServicesResolved"]:
+                    log.debug("Services discovered: %s, changed properties %s", object_path, changed_properties)
+                    miflora._services_resolved = True
+                    # Characteristics may already exist (or arrive via object-added); bind any present ones.
+                    self._bind_existing_gatt(miflora)
+                    self._try_mark_services_ready(miflora)
+                else:
+                    miflora._services_resolved = False
+                    miflora._services_discovered.clear()
         elif MIFLORA_UUID in changed_properties.get("ServiceData", {}):
             log.debug(
                 "Removing already discovered MiFlora %s (previous session?), to rediscover services",
